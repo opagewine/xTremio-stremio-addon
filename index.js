@@ -547,7 +547,19 @@ function isNotWebReady(url, ext) {
     return !(isHttps && isMp4);
 }
 
-async function xtremioGet(cfg, action, extraParams = '', { timeoutMs = 15000 } = {}) {
+// Some providers drop single requests from cloud hosts; retry before giving up.
+async function xtremioGet(cfg, action, extraParams = '', options) {
+    for (let attempt = 1; ; attempt++) {
+        try {
+            return await xtremioGetOnce(cfg, action, extraParams, options);
+        } catch (e) {
+            if (attempt >= 3) throw e;
+            await new Promise(resolve => setTimeout(resolve, attempt * 1000));
+        }
+    }
+}
+
+async function xtremioGetOnce(cfg, action, extraParams = '', { timeoutMs = 15000 } = {}) {
     const base = normalizeUrl(cfg.serverUrl);
     const url = `${base}/player_api.php?username=${encodeURIComponent(cfg.username)}&password=${encodeURIComponent(cfg.password)}&action=${action}${extraParams}`;
     await assertSafeOutboundUrl(url);
@@ -848,11 +860,13 @@ seriesInfoRefreshTimer.unref();
 async function getCategories(cfg) {
     const key = accountCacheKey(cfg);
     return catCache.get(key, async () => {
-        const results = await Promise.allSettled([
-            xtremioGet(cfg, 'get_live_categories', '', { timeoutMs: CATEGORY_TIMEOUT_MS }),
-            xtremioGet(cfg, 'get_vod_categories', '', { timeoutMs: CATEGORY_TIMEOUT_MS }),
-            xtremioGet(cfg, 'get_series_categories', '', { timeoutMs: CATEGORY_TIMEOUT_MS })
-        ]);
+        // One after another: the provider may refuse parallel connections.
+        const results = [];
+        for (const action of ['get_live_categories', 'get_vod_categories', 'get_series_categories']) {
+            results.push(...await Promise.allSettled([
+                xtremioGet(cfg, action, '', { timeoutMs: CATEGORY_TIMEOUT_MS })
+            ]));
+        }
 
         const pick = r => (r.status === 'fulfilled' && Array.isArray(r.value)) ? r.value : [];
 
